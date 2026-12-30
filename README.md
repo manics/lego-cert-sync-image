@@ -1,27 +1,57 @@
-# GHCR Container Image Template
+# K8TRE `lego` `DNS-PERSIST-01` Certificate Sync Image
 
-[![Build](https://github.com/manics/ghcr-container-image-template/actions/workflows/build.yml/badge.svg)](https://github.com/manics/ghcr-container-image-template/actions/workflows/build.yml)
+[![Build](https://github.com/manics/lego-cert-sync-image/actions/workflows/build.yml/badge.svg)](https://github.com/manics/lego-cert-sync-image/actions/workflows/build.yml)
 
-A template repository for automatically building and pushing container (Docker) images to [GitHub Container Registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry).
+Container image for syncing wildcard TLS certificates from [Google Trust Services](https://pki.goog/) using [`lego`](https://go-acme.github.io/lego/) into [Google Cloud Secret Manager](https://cloud.google.com/security/products/secret-manager).
 
-To use this repository click `Use this template` and modify [`Dockerfile`](Dockerfile).
+[`DNS-PERSIST-01` validation](https://developers.google.com/public-key-infrastructure/updates/september2026-dns-persist-01) requires a one-off creation of a DNS TXT record that can be done manually, so there's no need to provide API credentials to your DSN server.
+Lego is used because at present [cert-manager does not support this](https://github.com/cert-manager/cert-manager/issues/8373).
 
-## Linting and testing
+## Environment Variables
 
-Either run `prek run --all-files` or `pre-commit` for linting, or delete the `lint` job in [`.github/workflows/build.yml`](.github/workflows/build.yml).
-Linters are configured in [`.pre-commit-config.yaml`](.pre-commit-config.yaml).
+| Variable            | Required | Default               | Description                                                           |
+| ------------------- | -------- | --------------------- | --------------------------------------------------------------------- |
+| `GCP_PROJECT`       | Yes      | —                     | GCP Project ID                                                        |
+| `DOMAIN`            | Yes      | —                     | Base domain (issues `*.<DOMAIN>` and `<DOMAIN>`)                      |
+| `ACME_EMAIL`        | Yes      | —                     | Contact email for ACME account registration                           |
+| `TLS_SECRET_ID`     | Yes      | —                     | GCP Secret Manager secret ID storing `{"tls.crt","tls.key","ca.crt"}` |
+| `ACCOUNT_SECRET_ID` | Yes      | —                     | GCP Secret Manager secret ID storing persisted `.lego/accounts/`      |
+| `ACME_SERVER`       | No       | `googletrust-staging` | `googletrust-staging` or `googletrust` (production)                   |
+| `RENEW_DAYS`        | No       | `30`                  | Renew certificate if fewer than N days remain                         |
+| `FORCE_RENEW`       | No       | `false`               | Set to `true` to bypass expiry check                                  |
 
-Either edit the [`ci/test.sh`](ci/test.sh) script to test your image, or delete the `test` job in [`.github/workflows/build.yml`](.github/workflows/build.yml).
+## Usage
 
-## Publishing
+```bash
+docker run --rm \
+  -e GCP_PROJECT="my-gcp-project" \
+  -e DOMAIN="k8tre.example.org" \
+  -e ACME_EMAIL="admin@example.org" \
+  -e TLS_SECRET_ID="gateway-tls" \
+  -e ACCOUNT_SECRET_ID="gateway-tls-acme-account-googletrust-staging" \
+  -e ACME_SERVER="googletrust-staging" \
+  ghcr.io/manics/lego-cert-sync-image:main
+```
 
-[GitHub actions](.github/workflows/build.yml) will build every image for AMD64 and ARM64.
+Authenticate using Application Default Credentials (e.g. GKE Workload Identity Federation or `GOOGLE_APPLICATION_CREDENTIALS`) with:
 
-- Every push to `main` is pushed to `ghcr.io/${{ github.repository }}:main`.
-- Tags are pushed to `ghcr.io/${{ github.repository }}:TAG`.
-- Change the `Docker meta` step if you want all pushes to be tagged `latest`.
+- `roles/publicca.externalAccountKeyCreator` on the project
+- `roles/secretmanager.secretAccessor` and `roles/secretmanager.secretVersionAdder` on `TLS_SECRET_ID` and `ACCOUNT_SECRET_ID`
 
-## Licence
+### One-Time `DNS-PERSIST-01` Bootstrap
 
-This repository uses the MIT No Attribution licence.
-Feel free to use and relicense as you wish.
+1. Run the container once before creating the DNS record. It mints a GTS EAB key, registers the ACME account, persists `.lego/accounts/` to `ACCOUNT_SECRET_ID`, and prints the required standing TXT record:
+   ```text
+   Host:  _validation-persist.<DOMAIN>
+   Type:  TXT
+   Value: pki.goog; accounturi=https://...; policy=wildcard
+   ```
+2. Publish that TXT record once in your external DNS zone.
+3. Re-run the container - `lego` validates via `dns-persist-01` and uploads the wildcard certificate to `TLS_SECRET_ID`. Subsequent scheduled runs renew automatically when fewer than `RENEW_DAYS` remain.
+
+## Local Build & Testing
+
+```bash
+docker build -t lego-cert-sync:test .
+pytest -v
+```
