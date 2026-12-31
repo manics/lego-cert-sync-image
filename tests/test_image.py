@@ -278,6 +278,7 @@ def test_e2e_lifecycle(pebble_env: PebbleEnv, tmp_path: Path):
 
     secret = json.loads(pebble_env.secret_value(TLS_SECRET_ID))
     assert "BEGIN CERTIFICATE" in secret["ca.crt"]
+    assert secret["acme.server"] == "https://pebble:14000/dir"
     crt_path = tmp_path / "tls.crt"
     key_path = tmp_path / "tls.key"
     crt_path.write_text(secret["tls.crt"])
@@ -303,7 +304,52 @@ def test_e2e_lifecycle(pebble_env: PebbleEnv, tmp_path: Path):
     assert "skipping renewal" in res_c.stdout
     assert pebble_env.secret_version(TLS_SECRET_ID) == 1
 
-    # D. Forced renewal bypasses expiry check and uploads a new secret version
-    pebble_env.run_sync({"FORCE_RENEW": "true"})
+    # D. Switching ACME_SERVER (e.g. staging -> prod) renews even when valid
+    secret["acme.server"] = "googletrust-staging"
+    (pebble_env.state_dir / "secrets" / TLS_SECRET_ID / "latest").write_text(
+        json.dumps(secret)
+    )
+    res_d = pebble_env.run_sync({"RENEW_DAYS": "30"})
+    assert "server/domain mismatch" in res_d.stdout
     assert pebble_env.secret_version(TLS_SECRET_ID) == 2
+    assert (
+        json.loads(pebble_env.secret_value(TLS_SECRET_ID))["acme.server"]
+        == "https://pebble:14000/dir"
+    )
+
+    # E. Forced renewal bypasses expiry check and uploads a new secret version
+    pebble_env.run_sync({"FORCE_RENEW": "true"})
+    assert pebble_env.secret_version(TLS_SECRET_ID) == 3
     assert pebble_env.eab_calls() == 1
+
+
+def test_aia_verification_rejects_forged_ca():
+    """Verify OpenSSL rejects a forged root CA and accepts the genuine signer."""
+    script = (
+        "set -eu; "
+        "openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/ca.key "
+        "  -out /tmp/ca.crt -days 1 -subj '/CN=RealCA' "
+        "  -addext 'basicConstraints=critical,CA:TRUE' 2>/dev/null; "
+        "openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/evil.key "
+        "  -out /tmp/evil.crt -days 1 -subj '/CN=EvilCA' "
+        "  -addext 'basicConstraints=critical,CA:TRUE' 2>/dev/null; "
+        "openssl req -newkey rsa:2048 -nodes -keyout /tmp/int.key "
+        "  -out /tmp/int.csr -subj '/CN=Intermediate' 2>/dev/null; "
+        "openssl x509 -req -in /tmp/int.csr -CA /tmp/ca.crt -CAkey /tmp/ca.key "
+        "  -CAcreateserial -out /tmp/int.crt -days 1 2>/dev/null; "
+        "openssl verify -no-CAfile -no-CApath -no-CAstore -partial_chain "
+        "  -trusted /tmp/ca.crt /tmp/int.crt >/dev/null; "
+        "! openssl verify -no-CAfile -no-CApath -no-CAstore -partial_chain "
+        "  -trusted /tmp/evil.crt /tmp/int.crt >/dev/null 2>&1"
+    )
+    res = run_cmd(
+        CONTAINER_CMD,
+        "run",
+        "--rm",
+        "--entrypoint",
+        "sh",
+        IMAGE,
+        "-c",
+        script,
+    )
+    assert res.returncode == 0

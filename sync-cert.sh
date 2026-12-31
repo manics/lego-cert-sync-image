@@ -38,17 +38,20 @@ if [ "${FORCE_RENEW}" != "true" ]; then
       --secret="${TLS_SECRET_ID}" \
       --project="${GCP_PROJECT}" 2>/dev/null); then
     printf '%s' "${EXISTING_JSON}" | jq -r '.["tls.crt"] // empty' > "${CERT_TMP}"
+    EXISTING_SERVER=$(printf '%s' "${EXISTING_JSON}" | jq -r '.["acme.server"] // empty')
     if [ -s "${CERT_TMP}" ]; then
       SUBJ=$(openssl x509 -in "${CERT_TMP}" -noout -subject 2>/dev/null || true)
       ISSUER=$(openssl x509 -in "${CERT_TMP}" -noout -issuer 2>/dev/null || true)
-      HAS_WILDCARD=$(openssl x509 -in "${CERT_TMP}" -noout -ext subjectAltName 2>/dev/null | grep -F "DNS:*.${DOMAIN}" || true)
+      HAS_WILDCARD=$(openssl x509 -in "${CERT_TMP}" -noout -ext subjectAltName 2>/dev/null | \
+        tr ',' '\n' | sed 's/^[[:space:]]*//' | grep -Fx "DNS:*.${DOMAIN}" || true)
       if [ -n "${SUBJ}" ] && [ "${SUBJ}" != "${ISSUER}" ] && [ -n "${HAS_WILDCARD}" ] && \
+         [ "${EXISTING_SERVER}" = "${ACME_SERVER}" ] && \
          openssl x509 -in "${CERT_TMP}" -noout -checkend "$((RENEW_DAYS * 86400))" >/dev/null 2>&1; then
         END_DATE=$(openssl x509 -in "${CERT_TMP}" -noout -enddate)
-        echo "Existing CA-signed certificate for *.${DOMAIN} is still valid (${END_DATE}, threshold ${RENEW_DAYS}d); skipping renewal."
+        echo "Existing CA-signed certificate for *.${DOMAIN} (${ACME_SERVER}) is still valid (${END_DATE}, threshold ${RENEW_DAYS}d); skipping renewal."
         exit 0
       fi
-      echo "Existing certificate needs issuance/renewal (self-signed, domain mismatch, or <${RENEW_DAYS}d remaining)."
+      echo "Existing certificate needs issuance/renewal (self-signed, server/domain mismatch, or <${RENEW_DAYS}d remaining)."
     fi
   else
     echo "No existing version found in secret ${TLS_SECRET_ID}; requesting initial certificate."
@@ -158,44 +161,70 @@ fi
 
 # Start from the last certificate in the issued chain and walk AIA CA Issuers URIs
 # until reaching the self-signed root CA (falls back to the last cert if no AIA URI).
+# Skip AIA fetching entirely when the issuer is already trusted by the system CA store
+# (e.g. production GTS), and cryptographically verify every fetched issuer certificate
+# against the current certificate to prevent plain-HTTP MITM root injection.
 awk '/-----BEGIN CERTIFICATE-----/{buf=""} {buf=buf $0 "\n"} END{printf "%s", buf}' "${CRT_FILE}" > "${CA_FILE}"
-HOP=0
-while [ "${HOP}" -lt 5 ]; do
-  HOP=$((HOP + 1))
-  CA_SUBJ=$(openssl x509 -in "${CA_FILE}" -noout -subject 2>/dev/null || true)
-  CA_ISSUER=$(openssl x509 -in "${CA_FILE}" -noout -issuer 2>/dev/null || true)
-  if [ -n "${CA_SUBJ}" ] && [ "${CA_SUBJ}" = "${CA_ISSUER}" ]; then
-    echo "Resolved root CA: ${CA_SUBJ}"
-    break
-  fi
-  AIA_URI=$(openssl x509 -in "${CA_FILE}" -noout -ext authorityInfoAccess 2>/dev/null | \
-    sed -n 's/.*CA Issuers - URI://p' | head -n 1 | tr -d '\r')
-  if [ -z "${AIA_URI}" ]; then
-    echo "No AIA CA Issuers URI found; using issuer certificate as ca.crt."
-    break
-  fi
-  echo "Fetching issuer certificate from ${AIA_URI}..."
-  if ! wget -qO /tmp/aia-next.raw "${AIA_URI}"; then
-    echo "WARNING: Failed to fetch ${AIA_URI}; keeping current issuer as ca.crt." >&2
-    break
-  fi
-  if grep -q "BEGIN CERTIFICATE" /tmp/aia-next.raw; then
-    mv /tmp/aia-next.raw "${CA_FILE}"
-  elif openssl x509 -inform DER -in /tmp/aia-next.raw -outform PEM -out /tmp/aia-next.pem 2>/dev/null; then
+if openssl verify "${CA_FILE}" >/dev/null 2>&1; then
+  echo "Issuer certificate is already trusted by the system CA bundle; skipping AIA fetch."
+else
+  HOP=0
+  while [ "${HOP}" -lt 5 ]; do
+    HOP=$((HOP + 1))
+    CA_SUBJ=$(openssl x509 -in "${CA_FILE}" -noout -subject 2>/dev/null || true)
+    CA_ISSUER=$(openssl x509 -in "${CA_FILE}" -noout -issuer 2>/dev/null || true)
+    if [ -n "${CA_SUBJ}" ] && [ "${CA_SUBJ}" = "${CA_ISSUER}" ]; then
+      echo "Resolved root CA: ${CA_SUBJ}"
+      break
+    fi
+    AIA_URI=$(openssl x509 -in "${CA_FILE}" -noout -ext authorityInfoAccess 2>/dev/null | \
+      sed -n 's/.*CA Issuers - URI://p' | head -n 1 | tr -d '\r')
+    if [ -z "${AIA_URI}" ]; then
+      echo "No AIA CA Issuers URI found; using issuer certificate as ca.crt."
+      break
+    fi
+    FETCHED=false
+    case "${AIA_URI}" in
+      http://*)
+        HTTPS_URI="https://${AIA_URI#http://}"
+        echo "Fetching issuer certificate from ${HTTPS_URI}..."
+        if wget -qO /tmp/aia-next.raw "${HTTPS_URI}" 2>/dev/null; then
+          FETCHED=true
+        fi
+        ;;
+    esac
+    if [ "${FETCHED}" = "false" ]; then
+      echo "Fetching issuer certificate from ${AIA_URI}..."
+      if ! wget -qO /tmp/aia-next.raw "${AIA_URI}"; then
+        echo "WARNING: Failed to fetch ${AIA_URI}; keeping current issuer as ca.crt." >&2
+        rm -f /tmp/aia-next.raw
+        break
+      fi
+    fi
+    if grep -q "BEGIN CERTIFICATE" /tmp/aia-next.raw; then
+      mv /tmp/aia-next.raw /tmp/aia-next.pem
+    elif openssl x509 -inform DER -in /tmp/aia-next.raw -outform PEM -out /tmp/aia-next.pem 2>/dev/null; then
+      rm -f /tmp/aia-next.raw
+    else
+      echo "WARNING: Could not parse issuer certificate from ${AIA_URI}; keeping current issuer as ca.crt." >&2
+      rm -f /tmp/aia-next.raw
+      break
+    fi
+    if ! openssl verify -no-CAfile -no-CApath -no-CAstore -partial_chain -trusted /tmp/aia-next.pem "${CA_FILE}" >/dev/null 2>&1; then
+      echo "WARNING: Fetched certificate from ${AIA_URI} did not sign current issuer; rejecting and keeping current issuer as ca.crt." >&2
+      rm -f /tmp/aia-next.pem
+      break
+    fi
     mv /tmp/aia-next.pem "${CA_FILE}"
-    rm -f /tmp/aia-next.raw
-  else
-    echo "WARNING: Could not parse issuer certificate from ${AIA_URI}; keeping current issuer as ca.crt." >&2
-    rm -f /tmp/aia-next.raw
-    break
-  fi
-done
+  done
+fi
 
 jq -n \
   --rawfile crt "${CRT_FILE}" \
   --rawfile key "${KEY_FILE}" \
   --rawfile ca "${CA_FILE}" \
-  '{"tls.crt": $crt, "tls.key": $key, "ca.crt": $ca}' | \
+  --arg server "${ACME_SERVER}" \
+  '{"tls.crt": $crt, "tls.key": $key, "ca.crt": $ca, "acme.server": $server}' | \
   gcloud secrets versions add "${TLS_SECRET_ID}" \
     --project="${GCP_PROJECT}" \
     --data-file=- >/dev/null
